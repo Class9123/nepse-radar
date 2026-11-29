@@ -1,0 +1,124 @@
+name: Update NEPSE predictions
+
+# Runs after the data repo's evening updates (Nepal time = UTC+5:45), Sunday to Thursday sessions.
+# The first step is cheap: if the data repo has not changed since the last build, the job stops there.
+on:
+  schedule:
+    - cron: "30 15 * * 0-4"   # 21:15 Nepal time, Sun-Thu
+    - cron: "30 2 * * 1-5"    # 08:15 Nepal time next morning, catches a missed update
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "auto = fine-tune the saved model (full training if none exists)"
+        type: choice
+        options: [auto, incremental, full]
+        default: auto
+      force:
+        description: "Rebuild even if nothing changed"
+        type: boolean
+        default: false
+      smoke:
+        description: "Smoke test: random placeholder predictions, no PyTorch (use once to check the pipeline and Pages)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nepse-update
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: Aabishkar2/nepse-data
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Restore the previous site (model, journal, state)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git clone --quiet --depth 1 --branch gh-pages "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" site-prev
+            cp -r site-prev/. site/
+            rm -rf site/.git site-prev
+            echo "restored previous site:"; ls site site/data 2>/dev/null | head -20
+          else
+            echo "no gh-pages branch yet: first run"
+          fi
+
+      - name: Has the data repo changed since the last build?
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -uo pipefail
+          J=$(curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${DATA_REPO}/commits?per_page=1" || true)
+          SHA=$(printf '%s' "$J" | python3 -c 'import sys,json; print(json.load(sys.stdin)[0]["sha"])' 2>/dev/null || true)
+          CDATE=$(printf '%s' "$J" | python3 -c 'import sys,json; print(json.load(sys.stdin)[0]["commit"]["committer"]["date"])' 2>/dev/null || true)
+          if [ -z "$SHA" ]; then SHA=$(git ls-remote "https://github.com/${DATA_REPO}.git" HEAD | cut -f1); fi
+          PREV=$(python3 -c "import json;print(json.load(open('site/data/state.json')).get('data_sha',''))" 2>/dev/null || true)
+          echo "data repo head: ${SHA} (committed ${CDATE:-unknown}); last built from: ${PREV:-nothing}"
+          CHANGED=true
+          if [ "$SHA" = "$PREV" ] && [ "$FORCE" != "true" ] && [ "$MODE" != "full" ]; then CHANGED=false; echo "unchanged: nothing to do"; fi
+          { echo "sha=${SHA}"; echo "date=${CDATE}"; echo "changed=${CHANGED}"; } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        if: steps.check.outputs.changed == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Download the data
+        if: steps.check.outputs.changed == 'true'
+        run: git clone --quiet --depth 1 "https://github.com/${DATA_REPO}.git" data-src
+
+      - name: Grade forecasts, update the model, forecast the next session
+        id: build
+        if: steps.check.outputs.changed == 'true'
+        env:
+          MODE: ${{ inputs.mode || 'auto' }}
+          FORCE_FLAG: ${{ inputs.force && '--force' || '' }}
+          SMOKE_FLAG: ${{ inputs.smoke && '--fake-model' || '' }}
+          DATA_SHA: ${{ steps.check.outputs.sha }}
+          DATA_DATE: ${{ steps.check.outputs.date }}
+        run: |
+          python scripts/build.py \
+            --data-dir data-src/data/company-wise --site site \
+            --mode "$MODE" $FORCE_FLAG $SMOKE_FLAG \
+            --data-sha "$DATA_SHA" --data-commit-date "$DATA_DATE" \
+            --seed-ckpt seed/nepse_v3.pt --max-minutes 335
+
+      - name: Publish to GitHub Pages (gh-pages branch)
+        if: steps.check.outputs.changed == 'true' && steps.build.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASOF: ${{ steps.build.outputs.asof }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          cp index.html site/index.html
+          touch site/.nojekyll
+          cd site
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "NEPSE data to ${ASOF}, model ${VERSION}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+          echo "published"
